@@ -86,6 +86,24 @@ class TestModelsRegistry(unittest.TestCase):
             finally:
                 models.search_dirs = orig_search
 
+    def test_clean_state_dict_strips_module_before_filtering(self):
+        raw = {
+            "module.block0.conv0.0.weight": 1,
+            "encode.cnn0.weight": 2,
+            "module.teacher.conv0.0.0.weight": 3,
+            "module.caltime.0.weight": 4,
+            "teacher.lastconv.0.bias": 5,
+            "caltime.8.bias": 6,
+        }
+        cleaned = models._clean_state_dict(raw)
+        self.assertEqual(
+            cleaned,
+            {
+                "block0.conv0.0.weight": 1,
+                "encode.cnn0.weight": 2,
+            },
+        )
+
 
 class TestEngineHelpers(unittest.TestCase):
     def test_resolve_scale(self):

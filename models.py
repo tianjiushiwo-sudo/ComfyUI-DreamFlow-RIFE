@@ -215,6 +215,17 @@ def _build_ifnet(arch: str):
     return IFNet()
 
 
+def _clean_state_dict(state_dict: dict) -> dict:
+    """Strip DDP 'module.' prefix first, then drop training-only 'teacher.' / 'caltime.' keys."""
+    cleaned = {}
+    for k, v in state_dict.items():
+        name = k[7:] if k.startswith("module.") else k
+        if name.startswith(("teacher.", "caltime.")):
+            continue
+        cleaned[name] = v
+    return cleaned
+
+
 def load_model(model_key: str):
     """Load and cache the RIFE IFNet model on CPU in eval mode."""
     if model_key in _MODEL_CACHE:
@@ -229,12 +240,7 @@ def load_model(model_key: str):
 
     net = _build_ifnet(spec.arch)
     state_dict = torch.load(path, map_location="cpu", weights_only=True)
-    cleaned = {
-        (k[7:] if k.startswith("module.") else k): v
-        for k, v in state_dict.items()
-        if not k.startswith(("teacher.", "caltime."))
-    }
-    net.load_state_dict(cleaned, strict=True)
+    net.load_state_dict(_clean_state_dict(state_dict), strict=True)
     net.eval()
 
     _MODEL_CACHE.clear()
