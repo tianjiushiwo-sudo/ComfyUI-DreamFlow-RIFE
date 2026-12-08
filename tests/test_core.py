@@ -10,6 +10,7 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.error
 import wave
 
 PACK_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -276,6 +277,151 @@ class TestNodeDefinition(unittest.TestCase):
                     sys.modules.pop(k, None)
                 else:
                     sys.modules[k] = v
+
+
+class _FakeHttpResponse:
+    def __init__(self, body: bytes, status: int = 200, headers: dict[str, str] | None = None):
+        self._buf = io.BytesIO(body)
+        self.status = status
+        self.headers = headers or {}
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def getcode(self) -> int:
+        return self.status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class TestModelDownload(unittest.TestCase):
+    def setUp(self):
+        self._orig_delay = models._DOWNLOAD_RETRY_DELAY
+        self._orig_urlopen = models.urllib.request.urlopen
+        models._DOWNLOAD_RETRY_DELAY = 0.0
+
+    def tearDown(self):
+        models._DOWNLOAD_RETRY_DELAY = self._orig_delay
+        models.urllib.request.urlopen = self._orig_urlopen
+
+    def test_download_resumes_after_incomplete_stream(self):
+        payload = bytes((i % 251) for i in range(1000))
+        seen_ranges: list[str | None] = []
+
+        def fake_urlopen(req, timeout=30):
+            seen_ranges.append(req.headers.get("Range"))
+            if len(seen_ranges) == 1:
+                return _FakeHttpResponse(
+                    payload[:600],
+                    status=200,
+                    headers={"Content-Length": str(len(payload))},
+                )
+            self.assertEqual(req.headers.get("Range"), "bytes=600-")
+            return _FakeHttpResponse(
+                payload[600:],
+                status=206,
+                headers={
+                    "Content-Length": str(len(payload) - 600),
+                    "Content-Range": f"bytes 600-{len(payload) - 1}/{len(payload)}",
+                },
+            )
+
+        models.urllib.request.urlopen = fake_urlopen
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "rife425_heavy.pth")
+            out = models.download_model("rife425_heavy", dest_path=dest)
+            self.assertEqual(out, dest)
+            self.assertFalse(os.path.exists(dest + ".part"))
+            with open(dest, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+            self.assertEqual(seen_ranges, [None, "bytes=600-"])
+
+    def test_download_handles_200_when_server_ignores_range(self):
+        payload = bytes((i % 199) for i in range(1000))
+        calls = {"n": 0}
+
+        def fake_urlopen(req, timeout=30):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _FakeHttpResponse(
+                    payload[:400],
+                    status=200,
+                    headers={"Content-Length": str(len(payload))},
+                )
+            self.assertEqual(req.headers.get("Range"), "bytes=400-")
+            return _FakeHttpResponse(
+                payload,
+                status=200,
+                headers={"Content-Length": str(len(payload))},
+            )
+
+        models.urllib.request.urlopen = fake_urlopen
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "rife425.pth")
+            models.download_model("rife425", dest_path=dest)
+            with open(dest, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+            self.assertEqual(calls["n"], 2)
+
+    def test_download_recovers_from_416_stale_part(self):
+        payload = b"valid-rife-checkpoint-" * 50
+        seen_ranges: list[str | None] = []
+
+        def fake_urlopen(req, timeout=30):
+            seen_ranges.append(req.headers.get("Range"))
+            if len(seen_ranges) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    416,
+                    "Range Not Satisfiable",
+                    {"Content-Range": f"bytes */{len(payload)}"},
+                    io.BytesIO(b""),
+                )
+            return _FakeHttpResponse(
+                payload,
+                status=200,
+                headers={"Content-Length": str(len(payload))},
+            )
+
+        models.urllib.request.urlopen = fake_urlopen
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "rife425_lite.pth")
+            with open(dest + ".part", "wb") as fh:
+                fh.write(b"stale-" * 500)
+            models.download_model("rife425_lite", dest_path=dest)
+            with open(dest, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+            self.assertEqual(len(seen_ranges), 2)
+            self.assertIsNone(seen_ranges[1])
+
+    def test_download_falls_back_immediately_on_404(self):
+        payload = b"mirror-rife49-bytes-" * 40
+        urls_called: list[str] = []
+
+        def fake_urlopen(req, timeout=30):
+            urls_called.append(req.full_url)
+            if len(urls_called) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 404, "Not Found", {}, io.BytesIO(b"")
+                )
+            return _FakeHttpResponse(
+                payload,
+                status=200,
+                headers={"Content-Length": str(len(payload))},
+            )
+
+        models.urllib.request.urlopen = fake_urlopen
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "rife49.pth")
+            models.download_model("rife49", dest_path=dest)
+            with open(dest, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+            spec = models.get_model_spec("rife49")
+            self.assertEqual(urls_called, [spec.urls[0], spec.urls[1]])
 
 
 if __name__ == "__main__":

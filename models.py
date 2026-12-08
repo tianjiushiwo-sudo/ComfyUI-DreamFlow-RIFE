@@ -4,10 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import re
+import time
+import urllib.error
 import urllib.request
 
 _CHUNK_BYTES = 1 << 20
 _PACK_DIR = os.path.dirname(os.path.abspath(__file__))
+_DOWNLOAD_TIMEOUT = 30
+_DOWNLOAD_MAX_RETRIES = 5
+_DOWNLOAD_MAX_REQUESTS = 12
+_DOWNLOAD_RETRY_DELAY = 1.5
 
 
 @dataclass(frozen=True)
@@ -154,51 +161,152 @@ def _make_progress_bar(total: int):
         return None
 
 
+def _parse_content_range(header: str | None) -> tuple[int | None, int | None]:
+    """Parse HTTP Content-Range into (start_byte, total_bytes)."""
+    if not header:
+        return None, None
+    m = re.match(r"^\s*bytes\s+(?:(\d+)-(\d+)|\*)/(\d+|\*)\s*$", header, re.IGNORECASE)
+    if not m:
+        return None, None
+    start = int(m.group(1)) if m.group(1) is not None else None
+    total = int(m.group(3)) if m.group(3) != "*" else None
+    return start, total
+
+
+def _remove_part(part: str) -> None:
+    try:
+        if os.path.exists(part):
+            os.remove(part)
+    except OSError:
+        pass
+
+
 def download_model(model_key: str, dest_path: str | None = None) -> str:
-    """Atomically download a RIFE checkpoint using fallback URLs."""
+    """Atomically download a RIFE checkpoint with HTTP Range resume, retries, and mirror fallback."""
     spec = get_model_spec(model_key)
     target = dest_path or _default_download_dest(model_key)
     os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
     part = target + ".part"
 
     last_error: Exception | None = None
-    for url in spec.urls:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-DreamFlow-RIFE"})
-            with urllib.request.urlopen(req, timeout=30) as resp, open(part, "wb") as fh:
-                total = int(resp.headers.get("Content-Length") or 0)
-                print(f"[DreamFlow RIFE] Downloading {model_key} ({spec.size_hint}) -> {target}")
-                bar = _make_progress_bar(total)
-                got = 0
-                while True:
-                    _check_interrupted()
-                    chunk = resp.read(_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-                    got += len(chunk)
-                    if bar is not None:
-                        bar.update_absolute(min(got, total), total)
-            if total and got != total:
-                raise IOError(f"incomplete download ({got} of {total} bytes)")
-            os.replace(part, target)
-            print(f"[DreamFlow RIFE] Downloaded {model_key} -> {target}")
-            return target
-        except BaseException as exc:
-            try:
-                if os.path.exists(part):
-                    os.remove(part)
-            except OSError:
-                pass
-            # Propagate cancellation/interrupts immediately without retrying mirror URLs.
-            if not isinstance(exc, Exception):
-                raise
-            if type(exc).__name__ == "InterruptProcessingException":
-                raise
-            last_error = exc
-            print(f"[DreamFlow RIFE] Download attempt failed for {url}: {exc}")
+    for url_idx, url in enumerate(spec.urls):
+        if url_idx > 0:
+            _remove_part(part)
+        consecutive_failures = 0
+        requests_made = 0
+        expected_total = 0
 
-    raise RuntimeError(f"[DreamFlow RIFE] Failed to download {model_key} from all sources: {last_error}") from last_error
+        while requests_made < _DOWNLOAD_MAX_REQUESTS:
+            _check_interrupted()
+            requests_made += 1
+            existing = os.path.getsize(part) if os.path.isfile(part) else 0
+            if expected_total > 0 and existing > expected_total:
+                _remove_part(part)
+                existing = 0
+
+            headers = {"User-Agent": "ComfyUI-DreamFlow-RIFE"}
+            if existing > 0:
+                headers["Range"] = f"bytes={existing}-"
+
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=_DOWNLOAD_TIMEOUT) as resp:
+                    status = getattr(resp, "status", None) or resp.getcode() or 200
+                    content_len = int(resp.headers.get("Content-Length") or 0)
+                    if existing > 0 and status == 206:
+                        cr_start, cr_total = _parse_content_range(resp.headers.get("Content-Range"))
+                        if cr_start is not None and cr_start != existing:
+                            _remove_part(part)
+                            raise IOError(
+                                f"misaligned Content-Range start {cr_start} (expected {existing})"
+                            )
+                        total = cr_total or (existing + content_len if content_len > 0 else 0)
+                        mode = "ab"
+                        got = existing
+                        print(
+                            f"[DreamFlow RIFE] Resuming {model_key} from {existing} bytes -> {target}"
+                        )
+                    else:
+                        total = content_len
+                        mode = "wb"
+                        got = 0
+                        print(
+                            f"[DreamFlow RIFE] Downloading {model_key} ({spec.size_hint}) -> {target}"
+                        )
+
+                    if total > 0:
+                        expected_total = total
+                    bar = _make_progress_bar(total)
+                    if bar is not None and got > 0:
+                        bar.update_absolute(min(got, total), total)
+
+                    with open(part, mode) as fh:
+                        while True:
+                            _check_interrupted()
+                            chunk = resp.read(_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            got += len(chunk)
+                            if bar is not None:
+                                bar.update_absolute(min(got, total), total)
+
+                if got == 0:
+                    raise IOError("empty download")
+                if total and got != total:
+                    raise IOError(f"incomplete download ({got} of {total} bytes)")
+
+                os.replace(part, target)
+                print(f"[DreamFlow RIFE] Downloaded {model_key} -> {target}")
+                return target
+            except BaseException as exc:
+                # Propagate cancellation/interrupts immediately without retrying or resuming.
+                if not isinstance(exc, Exception) or type(exc).__name__ == "InterruptProcessingException":
+                    _remove_part(part)
+                    raise
+
+                if isinstance(exc, urllib.error.HTTPError):
+                    if exc.code == 416:
+                        _, cr_total = _parse_content_range(
+                            exc.headers.get("Content-Range") if exc.headers else None
+                        )
+                        if cr_total is not None and existing == cr_total and existing > 0:
+                            os.replace(part, target)
+                            print(f"[DreamFlow RIFE] Downloaded {model_key} -> {target}")
+                            return target
+                        _remove_part(part)
+                        expected_total = 0
+                    elif 400 <= exc.code < 500 and exc.code not in (408, 429):
+                        _remove_part(part)
+                        last_error = exc
+                        print(f"[DreamFlow RIFE] Download attempt failed for {url}: {exc}")
+                        break
+
+                new_size = os.path.getsize(part) if os.path.isfile(part) else 0
+                if new_size > existing:
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+
+                last_error = exc
+                print(
+                    f"[DreamFlow RIFE] Download attempt {requests_made} failed for {url}: {exc}"
+                )
+                if (
+                    consecutive_failures >= _DOWNLOAD_MAX_RETRIES
+                    or requests_made >= _DOWNLOAD_MAX_REQUESTS
+                ):
+                    _remove_part(part)
+                    break
+
+                if _DOWNLOAD_RETRY_DELAY > 0:
+                    _check_interrupted()
+                    time.sleep(min(_DOWNLOAD_RETRY_DELAY * max(1, consecutive_failures), 5.0))
+
+    _remove_part(part)
+    raise RuntimeError(
+        f"[DreamFlow RIFE] Failed to download {model_key} from all sources: {last_error}"
+    ) from last_error
 
 
 def _build_ifnet(arch: str):
