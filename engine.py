@@ -191,7 +191,7 @@ def build_encode_args(
         args.extend(["-map", "0:v:0"])
         audio_args = []
 
-    if encoder == "h264_nvenc":
+    if encoder == "h264_nvenc" and pix_fmt == "yuv420p":
         codec_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(int(crf)), "-b:v", "0"]
     else:
         codec_args = ["-c:v", "libx264", "-preset", "fast", "-crf", str(int(crf))]
@@ -385,7 +385,7 @@ class GPUFrameCache:
                 .numpy()
             )
             raw_bytes = raw_u8.tobytes()
-            t = rgb_hwc.permute(2, 0, 1).unsqueeze(0).to(self._dev, dtype=self._dtype).clamp_(0.0, 1.0)
+            t = rgb_hwc.permute(2, 0, 1).unsqueeze(0).to(self._dev, dtype=self._dtype).clamp(0.0, 1.0)
         else:
             raise ValueError(f"[DreamFlow RIFE] Frame {idx} has neither uint8 array nor tensor.")
 
@@ -587,6 +587,7 @@ def interpolate_images_to_mp4(
 
         dev = _get_torch_device()
         dtype = torch.float16 if dev.type == "cuda" else torch.float32
+        _soft_empty_cache()
         net = load_model(model_key).to(dev, dtype)
         net.scale_list = [s / scale for s in spec.base_scales]
         div, grid = _warp_grid(h + ph, w + pw, dev)
@@ -622,7 +623,12 @@ def interpolate_images_to_mp4(
                         _check_interrupted()
                         batch_jobs: list[tuple[int, float]] = []
                         batch_start = cursor
-                        while cursor < out_count and len(batch_jobs) < batch_size:
+                        max_window = max(batch_size * 2, 16)
+                        while (
+                            cursor < out_count
+                            and len(batch_jobs) < batch_size
+                            and (cursor - batch_start) < max_window
+                        ):
                             i, t = steps[cursor]
                             if t > 0.0 and i not in cuts:
                                 batch_jobs.append((i, t))
@@ -791,6 +797,7 @@ def interpolate_video_to_mp4(
 
         dev = _get_torch_device()
         dtype = torch.float16 if dev.type == "cuda" else torch.float32
+        _soft_empty_cache()
         net = load_model(model_key).to(dev, dtype)
         net.scale_list = [s / scale for s in spec.base_scales]
         div, grid = _warp_grid(h + ph, w + pw, dev)
@@ -927,9 +934,25 @@ def interpolate_video_to_mp4(
                         if progress_cb is not None:
                             progress_cb(len(batch_plan), target_out_count or est_out or out_frames_written)
 
-                dec.stdout.close()
+                early_stop = total_source_frames is None
+                if dec.stdout is not None:
+                    dec.stdout.close()
                 writer.close(abort=False)
-                if dec.wait() != 0 or enc.wait() != 0:
+                if early_stop:
+                    if dec.poll() is None:
+                        dec.terminate()
+                        try:
+                            dec.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            dec.kill()
+                            dec.wait()
+                    else:
+                        dec.wait()
+                    dec_ok = True
+                else:
+                    dec_ok = dec.wait() == 0
+                enc_ok = enc.wait() == 0
+                if not dec_ok or not enc_ok:
                     raise RuntimeError(
                         f"FFmpeg process failed (decode={dec.returncode}, encode={enc.returncode})."
                     )

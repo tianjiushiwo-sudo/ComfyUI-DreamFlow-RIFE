@@ -216,7 +216,12 @@ def _build_ifnet(arch: str):
 
 
 def _clean_state_dict(state_dict: dict) -> dict:
-    """Strip DDP 'module.' prefix first, then drop training-only 'teacher.' / 'caltime.' keys."""
+    """Unwrap nested checkpoints, strip DDP 'module.' prefix, and drop training-only keys."""
+    if isinstance(state_dict, dict):
+        if isinstance(state_dict.get("state_dict"), dict):
+            state_dict = state_dict["state_dict"]
+        elif isinstance(state_dict.get("model"), dict):
+            state_dict = state_dict["model"]
     cleaned = {}
     for k, v in state_dict.items():
         name = k[7:] if k.startswith("module.") else k

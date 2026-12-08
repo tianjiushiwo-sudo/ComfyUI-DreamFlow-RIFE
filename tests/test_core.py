@@ -103,6 +103,8 @@ class TestModelsRegistry(unittest.TestCase):
                 "encode.cnn0.weight": 2,
             },
         )
+        wrapped = {"state_dict": raw}
+        self.assertEqual(models._clean_state_dict(wrapped), cleaned)
 
 
 class TestEngineHelpers(unittest.TestCase):
@@ -159,6 +161,19 @@ class TestEngineHelpers(unittest.TestCase):
         self.assertIn("aac", nvenc_args)
         self.assertIn("+faststart", nvenc_args)
         self.assertIn("scale=in_range=pc:out_color_matrix=bt709:out_range=tv", nvenc_args)
+
+        odd_nvenc_args = engine.build_encode_args(
+            ffmpeg_bin="ffmpeg",
+            output_path="out3.mp4",
+            w=641,
+            h=480,
+            target_fps=48.0,
+            encoder="h264_nvenc",
+            crf=18,
+        )
+        self.assertIn("yuv444p", odd_nvenc_args)
+        self.assertIn("libx264", odd_nvenc_args)
+        self.assertNotIn("h264_nvenc", odd_nvenc_args)
 
         odd_x264_args = engine.build_encode_args(
             ffmpeg_bin="ffmpeg",
