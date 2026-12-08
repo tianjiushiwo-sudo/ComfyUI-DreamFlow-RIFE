@@ -1,0 +1,12 @@
+RIFE inference-only network code for ComfyUI-DreamFlow-RIFE.
+
+Upstream sources (MIT License):
+- Practical-RIFE by Zhewei Huang (hzwer): https://github.com/hzwer/Practical-RIFE
+- vs-rife by HolyWu: https://github.com/HolyWu/vs-rife
+
+Files in this directory:
+- warplayer.py          <- vsrife/warplayer.py
+- ifnet_v4_9.py         <- vsrife/IFNet_HDv3_v4_9.py (architecture shared with v4.7/v4.9)
+- ifnet_v4_25.py        <- vsrife/IFNet_HDv3_v4_25.py & vsrife/IFNet_HDv3_v4_26.py
+- ifnet_v4_25_lite.py   <- vsrife/IFNet_HDv3_v4_25_lite.py
+- ifnet_v4_25_heavy.py  <- vsrife/IFNet_HDv3_v4_25_heavy.py

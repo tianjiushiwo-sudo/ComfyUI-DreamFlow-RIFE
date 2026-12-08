@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+weights/
+*.pth
+*.pkl
+*.safetensors
+*.part
+*.mp4
+.DS_Store
+Thumbs.db

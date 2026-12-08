@@ -1,0 +1,247 @@
+"""RIFE model registry, discovery, atomic download, and cached loader."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+import urllib.request
+
+_CHUNK_BYTES = 1 << 20
+_PACK_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """Metadata describing a supported Practical-RIFE checkpoint."""
+
+    key: str
+    save_name: str
+    aliases: tuple[str, ...]
+    arch: str
+    modulo: int
+    base_scales: tuple[int, ...]
+    urls: tuple[str, ...]
+    size_hint: str
+
+
+MODEL_SPECS: dict[str, ModelSpec] = {
+    "rife425_heavy": ModelSpec(
+        key="rife425_heavy",
+        save_name="rife425_heavy.pth",
+        aliases=("rife425_heavy.pth", "flownet_v4.25.heavy.pkl"),
+        arch="4.25_heavy",
+        modulo=64,
+        base_scales=(16, 8, 4, 2, 1),
+        urls=("https://github.com/HolyWu/vs-rife/releases/download/model/flownet_v4.25.heavy.pkl",),
+        size_hint="88.4 MB",
+    ),
+    "rife425": ModelSpec(
+        key="rife425",
+        save_name="rife425.pth",
+        aliases=("rife425.pth", "flownet_v4.25.pkl"),
+        arch="4.25",
+        modulo=64,
+        base_scales=(16, 8, 4, 2, 1),
+        urls=("https://github.com/HolyWu/vs-rife/releases/download/model/flownet_v4.25.pkl",),
+        size_hint="24.6 MB",
+    ),
+    "rife425_lite": ModelSpec(
+        key="rife425_lite",
+        save_name="rife425_lite.pth",
+        aliases=("rife425_lite.pth", "flownet_v4.25.lite.pkl"),
+        arch="4.25_lite",
+        modulo=128,
+        base_scales=(32, 16, 8, 4, 1),
+        urls=("https://github.com/HolyWu/vs-rife/releases/download/model/flownet_v4.25.lite.pkl",),
+        size_hint="24.5 MB",
+    ),
+    "rife49": ModelSpec(
+        key="rife49",
+        save_name="rife49.pth",
+        aliases=("rife49.pth", "flownet_v4.9.pkl"),
+        arch="4.9",
+        modulo=32,
+        base_scales=(8, 4, 2, 1),
+        urls=(
+            "https://github.com/Fannovel16/ComfyUI-Frame-Interpolation/releases/download/models/rife49.pth",
+            "https://github.com/HolyWu/vs-rife/releases/download/model/flownet_v4.9.pkl",
+        ),
+        size_hint="21.3 MB",
+    ),
+    "rife426": ModelSpec(
+        key="rife426",
+        save_name="rife426.pth",
+        aliases=("rife426.pth", "flownet_v4.26.pkl"),
+        arch="4.25",
+        modulo=64,
+        base_scales=(16, 8, 4, 2, 1),
+        urls=(
+            "https://github.com/Fannovel16/ComfyUI-Frame-Interpolation/releases/download/models/rife426.pth",
+            "https://github.com/HolyWu/vs-rife/releases/download/model/flownet_v4.26.pkl",
+        ),
+        size_hint="24.6 MB",
+    ),
+}
+
+MODEL_NAMES: list[str] = list(MODEL_SPECS.keys())
+DEFAULT_MODEL: str = "rife425_heavy"
+
+_MODEL_CACHE: dict[str, object] = {}
+
+
+def get_model_spec(model_key: str) -> ModelSpec:
+    """Return the ModelSpec for a model key or raise ValueError if unknown."""
+    if model_key not in MODEL_SPECS:
+        raise ValueError(f"[DreamFlow RIFE] Unknown model '{model_key}'. Expected one of: {MODEL_NAMES}")
+    return MODEL_SPECS[model_key]
+
+
+def search_dirs() -> list[str]:
+    """Return ordered directories searched for local RIFE checkpoints."""
+    dirs: list[str] = []
+    try:
+        import folder_paths
+
+        dirs.append(os.path.join(folder_paths.models_dir, "rife"))
+    except Exception:
+        pass
+
+    custom_nodes_parent = os.path.dirname(_PACK_DIR)
+    dirs.append(os.path.join(custom_nodes_parent, "ComfyUI-Frame-Interpolation", "ckpts", "rife"))
+    dirs.append(os.path.join(_PACK_DIR, "weights"))
+
+    deduped: list[str] = []
+    for d in dirs:
+        norm = os.path.normpath(d)
+        if norm not in deduped:
+            deduped.append(norm)
+    return deduped
+
+
+def find_model_path(model_key: str) -> str | None:
+    """Locate an existing checkpoint on disk across search_dirs(), or return None."""
+    spec = get_model_spec(model_key)
+    for folder in search_dirs():
+        for alias in spec.aliases:
+            candidate = os.path.join(folder, alias)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def _default_download_dest(model_key: str) -> str:
+    spec = get_model_spec(model_key)
+    return os.path.join(search_dirs()[0], spec.save_name)
+
+
+def _check_interrupted() -> None:
+    try:
+        import comfy.model_management as mm
+
+        mm.throw_exception_if_processing_interrupted()
+    except ImportError:
+        return
+
+
+def _make_progress_bar(total: int):
+    if total <= 0:
+        return None
+    try:
+        import comfy.utils
+
+        return comfy.utils.ProgressBar(total)
+    except Exception:
+        return None
+
+
+def download_model(model_key: str, dest_path: str | None = None) -> str:
+    """Atomically download a RIFE checkpoint using fallback URLs."""
+    spec = get_model_spec(model_key)
+    target = dest_path or _default_download_dest(model_key)
+    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+    part = target + ".part"
+
+    last_error: Exception | None = None
+    for url in spec.urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-DreamFlow-RIFE"})
+            with urllib.request.urlopen(req, timeout=30) as resp, open(part, "wb") as fh:
+                total = int(resp.headers.get("Content-Length") or 0)
+                print(f"[DreamFlow RIFE] Downloading {model_key} ({spec.size_hint}) -> {target}")
+                bar = _make_progress_bar(total)
+                got = 0
+                while True:
+                    _check_interrupted()
+                    chunk = resp.read(_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    got += len(chunk)
+                    if bar is not None:
+                        bar.update_absolute(min(got, total), total)
+            if total and got != total:
+                raise IOError(f"incomplete download ({got} of {total} bytes)")
+            os.replace(part, target)
+            print(f"[DreamFlow RIFE] Downloaded {model_key} -> {target}")
+            return target
+        except BaseException as exc:
+            try:
+                if os.path.exists(part):
+                    os.remove(part)
+            except OSError:
+                pass
+            # Propagate cancellation/interrupts immediately without retrying mirror URLs.
+            if not isinstance(exc, Exception):
+                raise
+            if type(exc).__name__ == "InterruptProcessingException":
+                raise
+            last_error = exc
+            print(f"[DreamFlow RIFE] Download attempt failed for {url}: {exc}")
+
+    raise RuntimeError(f"[DreamFlow RIFE] Failed to download {model_key} from all sources: {last_error}") from last_error
+
+
+def _build_ifnet(arch: str):
+    if arch == "4.25_heavy":
+        from .rife.ifnet_v4_25_heavy import IFNet
+    elif arch == "4.25_lite":
+        from .rife.ifnet_v4_25_lite import IFNet
+    elif arch == "4.9":
+        from .rife.ifnet_v4_9 import IFNet
+    elif arch == "4.25":
+        from .rife.ifnet_v4_25 import IFNet
+    else:
+        raise ValueError(f"[DreamFlow RIFE] Unsupported architecture: {arch}")
+    return IFNet()
+
+
+def load_model(model_key: str):
+    """Load and cache the RIFE IFNet model on CPU in eval mode."""
+    if model_key in _MODEL_CACHE:
+        return _MODEL_CACHE[model_key]
+
+    import torch
+
+    spec = get_model_spec(model_key)
+    path = find_model_path(model_key)
+    if path is None:
+        path = download_model(model_key)
+
+    net = _build_ifnet(spec.arch)
+    state_dict = torch.load(path, map_location="cpu", weights_only=True)
+    cleaned = {
+        (k[7:] if k.startswith("module.") else k): v
+        for k, v in state_dict.items()
+        if not k.startswith(("teacher.", "caltime."))
+    }
+    net.load_state_dict(cleaned, strict=True)
+    net.eval()
+
+    _MODEL_CACHE.clear()
+    _MODEL_CACHE[model_key] = net
+    return net
+
+
+def clear_model_cache() -> None:
+    """Clear the cached CPU RIFE model instance."""
+    _MODEL_CACHE.clear()
